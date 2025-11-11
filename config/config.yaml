@@ -1,0 +1,70 @@
+# LookOut Configuration File
+
+# Model Configuration
+model:
+  detection:
+    name: "voxel_detector"
+    voxel_size: [0.1, 0.1, 0.2]
+    point_cloud_range: [-50.0, -50.0, -3.0, 50.0, 50.0, 3.0]
+    num_classes: 3  # vehicles, pedestrians, bicyclists
+    backbone: "resnet"
+    neck: "fpn"
+    
+  forecasting:
+    name: "diverse_forecaster"
+    hidden_dim: 128
+    num_layers: 3
+    num_modes: 15  # S=15 samples
+    prediction_horizon: 50  # 5 seconds at 10Hz
+    history_horizon: 10  # 1 second at 10Hz
+    diversity_weight: 1.0
+    reconstruction_weight: 1.0
+    
+  scoring:
+    name: "scenario_scorer"
+    hidden_dim: 64
+    num_layers: 2
+    
+  planning:
+    name: "contingency_planner"
+    planning_horizon: 100  # 10 seconds at 10Hz
+    shared_action_horizon: 10  # 1 second at 10Hz
+    num_contingent_plans: 15
+    safety_margin: 0.5
+    comfort_weight: 0.1
+    progress_weight: 1.0
+
+# Training Configuration
+training:
+  batch_size: 16
+  num_epochs: 50
+  learning_rate: 0.001
+  weight_decay: 0.0001
+  optimizer: "adam"
+  scheduler: "cosine"
+  warmup_epochs: 5
+  gradient_clip: 1.0
+  
+# Data Configuration
+data:
+  dataset: "atg4d"  # or "nuscenes"
+  data_root: "/path/to/data"
+  num_workers: 8
+  pin_memory: true
+  
+# Device Configuration
+device:
+  cuda: true
+  gpu_ids: [0]
+
+# Evaluation Configuration
+evaluation:
+  metrics:
+    - "mAP"
+    - "SADE"
+    - "SASD"
+    - "collision_rate"
+    - "progress"
+    - "jerk"
+    - "acceleration"
+
