@@ -34,13 +34,14 @@ class ContingencyPlanner(nn.Module):
         Compute cost for a trajectory given predicted futures
         Args:
             trajectory: [T, 2] - candidate trajectory
-            predicted_futures: [S, A, T, 2] - predicted futures for other agents
+            predicted_futures: [S, A, T_fut, 2] - predicted futures for other agents
             probabilities: [S] - probability of each future
             agent_sizes: [A+1, 2] - sizes of agents (including ego)
         Returns:
             total_cost: scalar
         """
-        S, A, T, _ = predicted_futures.shape
+        S, A, T_fut, _ = predicted_futures.shape
+        T_traj = trajectory.shape[0]
         device = trajectory.device
         
         # Safety cost: collision probability
@@ -48,9 +49,13 @@ class ContingencyPlanner(nn.Module):
         for s in range(S):
             prob = probabilities[s]
             for a in range(A):
-                other_traj = predicted_futures[s, a]  # [T, 2]
+                other_traj = predicted_futures[s, a]  # [T_fut, 2]
+                # Align trajectory lengths - use minimum length
+                min_len = min(T_traj, T_fut)
+                traj_aligned = trajectory[:min_len]  # [min_len, 2]
+                other_aligned = other_traj[:min_len]  # [min_len, 2]
                 # Check for collisions
-                distances = torch.norm(trajectory - other_traj, dim=-1)  # [T]
+                distances = torch.norm(traj_aligned - other_aligned, dim=-1)  # [min_len]
                 min_dist = (agent_sizes[0].sum() + agent_sizes[a+1].sum()) / 2.0
                 collision_mask = distances < (min_dist + self.safety_margin)
                 
@@ -132,23 +137,34 @@ class ContingencyPlanner(nn.Module):
                                 probabilities, agent_sizes):
         """Optimize shared action to minimize expected cost"""
         # Simplified: use gradient descent on waypoints
-        action = init_action.clone().requires_grad_(True)
-        optimizer = torch.optim.Adam([action], lr=0.1)
+        # Reduced iterations for memory efficiency
+        action = init_action.clone()
         
-        for _ in range(50):  # Optimization iterations
-            optimizer.zero_grad()
+        # Only require grad if we're in training mode
+        if self.training:
+            action = action.requires_grad_(True)
+            optimizer = torch.optim.Adam([action], lr=0.1)
             
-            # Compute cost for this action
-            cost = self.compute_cost(action, predicted_futures, probabilities, agent_sizes)
+            # Reduce iterations during training to save memory
+            num_iterations = 20  # Reduced from 50
             
-            cost.backward()
-            optimizer.step()
+            for _ in range(num_iterations):
+                optimizer.zero_grad()
+                
+                # Compute cost for this action
+                cost = self.compute_cost(action, predicted_futures, probabilities, agent_sizes)
+                
+                cost.backward()
+                optimizer.step()
+                
+                # Clamp to reasonable bounds
+                with torch.no_grad():
+                    action.clamp_(-100, 100)
             
-            # Clamp to reasonable bounds
-            with torch.no_grad():
-                action.clamp_(-100, 100)
-        
-        return action.detach()
+            return action.detach()
+        else:
+            # Inference: just return initialized action (or do simple optimization without gradients)
+            return action
     
     def _plan_contingent(self, start_state, predicted_future, agent_sizes, goal):
         """Plan contingent trajectory for a specific future"""
@@ -160,26 +176,42 @@ class ContingencyPlanner(nn.Module):
         trajectory = start_state.unsqueeze(0) + t.unsqueeze(1) * (goal - start_state).unsqueeze(0)
         
         # Optimize to avoid collisions with predicted future
-        trajectory = trajectory.requires_grad_(True)
-        optimizer = torch.optim.Adam([trajectory], lr=0.1)
-        
-        for _ in range(30):
-            optimizer.zero_grad()
+        # Only optimize if in training mode
+        if self.training:
+            # Reduced iterations for memory efficiency
+            trajectory = trajectory.requires_grad_(True)
+            optimizer = torch.optim.Adam([trajectory], lr=0.1)
             
-            # Check collisions with all agents
-            A = predicted_future.shape[0]
-            cost = 0.0
-            for a in range(A):
-                other_traj = predicted_future[a]  # [T, 2]
-                distances = torch.norm(trajectory - other_traj, dim=-1)
-                min_dist = (agent_sizes[0].sum() + agent_sizes[a+1].sum()) / 2.0
-                collision_cost = torch.exp(-distances / 2.0).sum()
-                cost += collision_cost
+            num_iterations = 15  # Reduced from 30
+            for _ in range(num_iterations):
+                optimizer.zero_grad()
+                
+                # Check collisions with all agents
+                A = predicted_future.shape[0]
+                T_fut = predicted_future.shape[1]
+                T_traj = trajectory.shape[0]
+                cost = 0.0
+                for a in range(A):
+                    other_traj = predicted_future[a]  # [T_fut, 2]
+                    # Align trajectory lengths
+                    min_len = min(T_traj, T_fut)
+                    traj_aligned = trajectory[:min_len]  # [min_len, 2]
+                    other_aligned = other_traj[:min_len]  # [min_len, 2]
+                    distances = torch.norm(traj_aligned - other_aligned, dim=-1)  # [min_len]
+                    min_dist = (agent_sizes[0].sum() + agent_sizes[a+1].sum()) / 2.0
+                    collision_cost = torch.exp(-distances / 2.0).sum()
+                    cost += collision_cost
+                
+                cost.backward()
+                optimizer.step()
+                
+                # Clear intermediate tensors
+                del cost
             
-            cost.backward()
-            optimizer.step()
-        
-        return trajectory.detach()
+            return trajectory.detach()
+        else:
+            # Inference: return initialized trajectory
+            return trajectory
     
     def forward(self, ego_state, predicted_futures, probabilities, agent_sizes, goal):
         """

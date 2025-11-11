@@ -136,6 +136,11 @@ class DiverseForecaster(nn.Module):
             nn.Linear(self.hidden_dim, self.latent_dim * 2)
         )
         
+        # Future trajectory encoder
+        # future: [B, A, T_fut, 2] -> flattened: [B*A, T_fut*2]
+        future_input_dim = self.prediction_horizon * 2  # T_fut * 2
+        self.future_proj = nn.Linear(future_input_dim, self.hidden_dim)
+        
         # Decoder
         self.decoder = CVAEDecoder(
             latent_dim=self.latent_dim,
@@ -188,14 +193,27 @@ class DiverseForecaster(nn.Module):
             dist = Normal(mean, std)
             latent = dist.rsample()
         else:  # posterior
-            # Encode future
+            # Encode future properly
             if len(encoding.shape) == 3:
-                B, A, _ = encoding.shape
-                future_flat = future.reshape(B * A, -1, 2)
-                # Use simple MLP to encode future
-                future_encoding = future_flat.mean(dim=1)  # Simplified
-                encoding_flat = encoding.reshape(B * A, -1)
-                combined = torch.cat([encoding_flat, future_encoding], dim=-1)
+                B, A, hidden_dim = encoding.shape
+                # future: [B, A, T_fut, 2]
+                # Flatten future trajectory
+                future_flat = future.reshape(B * A, -1)  # [B*A, T_fut*2]
+                # Ensure future_proj input dimension matches
+                if future_flat.shape[1] != self.prediction_horizon * 2:
+                    # Handle variable length - pad or truncate
+                    target_dim = self.prediction_horizon * 2
+                    if future_flat.shape[1] < target_dim:
+                        # Pad with zeros
+                        pad_size = target_dim - future_flat.shape[1]
+                        future_flat = torch.cat([future_flat, torch.zeros(B*A, pad_size, device=future_flat.device)], dim=1)
+                    else:
+                        # Truncate
+                        future_flat = future_flat[:, :target_dim]
+                # Project to hidden_dim
+                future_encoding = self.future_proj(future_flat)  # [B*A, hidden_dim]
+                encoding_flat = encoding.reshape(B * A, hidden_dim)  # [B*A, hidden_dim]
+                combined = torch.cat([encoding_flat, future_encoding], dim=-1)  # [B*A, hidden_dim*2]
                 params = self.posterior_net(combined)
                 mean, log_std = params.chunk(2, dim=-1)
                 std = torch.exp(log_std.clamp(-10, 10))
@@ -204,8 +222,11 @@ class DiverseForecaster(nn.Module):
                 latent = latent_flat.reshape(B, A, self.latent_dim)
             else:
                 # Single agent case
-                future_encoding = future.mean(dim=1)  # [B, 2]
-                combined = torch.cat([encoding, future_encoding], dim=-1)
+                # future: [B, T_fut, 2]
+                future_features = future.reshape(future.shape[0], -1)  # [B, T_fut*2]
+                # Project to hidden_dim
+                future_encoding = self.future_proj(future_features)  # [B, hidden_dim]
+                combined = torch.cat([encoding, future_encoding], dim=-1)  # [B, hidden_dim*2]
                 params = self.posterior_net(combined)
                 mean, log_std = params.chunk(2, dim=-1)
                 std = torch.exp(log_std.clamp(-10, 10))
@@ -252,25 +273,29 @@ class DiverseForecaster(nn.Module):
         S, B, A, T, _ = trajectories.shape
         device = trajectories.device
         
-        # If planner is provided, compute actual reactions
-        if planner is not None and ego_state is not None and goal is not None:
-            # Compute planner reactions for each scenario
+        # For training, use trajectory-based diversity to avoid gradient issues
+        # For inference, we can use planner-based diversity
+        # According to the paper, diversity should reward distinct SDV reactions,
+        # but for training efficiency, we'll use trajectory diversity as a proxy
+        # Always skip planner during training to save memory and avoid gradient issues
+        use_planner_diversity = False  # Disabled for memory efficiency
+        
+        if use_planner_diversity:
+            # Compute planner reactions for each scenario (inference only)
             reactions = []
-            for s in range(S):
-                # Get predicted futures for this scenario (excluding ego)
-                scenario_futures = trajectories[s]  # [B, A, T, 2]
-                # Use uniform probabilities for diversity computation
-                probs = torch.ones(S, B, device=device) / S
-                
-                # Compute planner reaction
-                shared_actions, _ = planner(
-                    ego_state, 
-                    scenario_futures.unsqueeze(0),  # [1, B, A, T, 2]
-                    probs[:1],  # [1, B]
-                    agent_sizes,
-                    goal
-                )
-                reactions.append(shared_actions)  # [B, T_shared, 2]
+            with torch.no_grad():
+                for s in range(S):
+                    scenario_futures = trajectories[s].detach()  # [B, A, T, 2]
+                    probs = torch.ones(S, B, device=device) / S
+                    
+                    shared_actions, _ = planner(
+                        ego_state.detach(), 
+                        scenario_futures.unsqueeze(0),
+                        probs[:1].detach(),
+                        agent_sizes.detach() if agent_sizes is not None else None,
+                        goal.detach()
+                    )
+                    reactions.append(shared_actions.detach())
             
             reactions = torch.stack(reactions)  # [S, B, T_shared, 2]
             
@@ -278,7 +303,6 @@ class DiverseForecaster(nn.Module):
             diversity_matrix = torch.zeros(S, S, device=device)
             for i in range(S):
                 for j in range(i + 1, S):
-                    # Measure difference in planner reactions
                     reaction_i = reactions[i]  # [B, T_shared, 2]
                     reaction_j = reactions[j]  # [B, T_shared, 2]
                     dist = torch.norm(reaction_i - reaction_j, dim=-1).mean()
@@ -345,13 +369,63 @@ class DiverseForecaster(nn.Module):
         # Encode agents
         agent_encodings = self.encode_agents(agent_histories, context_features)  # [B, A, hidden_dim]
         
-        if mode == 'train':
-            # Training: sample from posterior
+        # Store mode for diversity computation
+        self._current_mode = mode
+        
+        # For training, use fewer modes to save memory
+        num_modes_train = min(S, 5) if mode == 'train' else S
+        
+        if mode == 'train' and future_gt is not None:
+            # Training: sample from posterior (if ground truth available)
+            # Extract prior and posterior parameters for KL loss computation
             latent_codes = []
-            for s in range(S):
-                latent = self.sample_latent(agent_encodings, mode='posterior', future=future_gt)
+            prior_means_list = []
+            prior_log_stds_list = []
+            posterior_means_list = []
+            posterior_log_stds_list = []
+            
+            for s in range(num_modes_train):
+                # Get prior parameters
+                prior_params = self.prior_net(agent_encodings)  # [B, A, latent_dim*2]
+                prior_mean, prior_log_std = prior_params.chunk(2, dim=-1)  # Each: [B, A, latent_dim]
+                prior_means_list.append(prior_mean)
+                prior_log_stds_list.append(prior_log_std)
+                
+                # Get posterior parameters and sample latent
+                # Need to compute posterior params manually since sample_latent doesn't return them
+                B, A, hidden_dim = agent_encodings.shape
+                future_flat = future_gt.reshape(B * A, -1)  # [B*A, T_fut*2]
+                # Ensure dimension matches
+                if future_flat.shape[1] != self.prediction_horizon * 2:
+                    target_dim = self.prediction_horizon * 2
+                    if future_flat.shape[1] < target_dim:
+                        pad_size = target_dim - future_flat.shape[1]
+                        future_flat = torch.cat([future_flat, torch.zeros(B*A, pad_size, device=future_flat.device)], dim=1)
+                    else:
+                        future_flat = future_flat[:, :target_dim]
+                
+                future_encoding = self.future_proj(future_flat)  # [B*A, hidden_dim]
+                encoding_flat = agent_encodings.reshape(B * A, hidden_dim)  # [B*A, hidden_dim]
+                combined = torch.cat([encoding_flat, future_encoding], dim=-1)  # [B*A, hidden_dim*2]
+                posterior_params = self.posterior_net(combined)  # [B*A, latent_dim*2]
+                posterior_mean, posterior_log_std = posterior_params.chunk(2, dim=-1)  # Each: [B*A, latent_dim]
+                posterior_mean = posterior_mean.reshape(B, A, self.latent_dim)
+                posterior_log_std = posterior_log_std.reshape(B, A, self.latent_dim)
+                posterior_means_list.append(posterior_mean)
+                posterior_log_stds_list.append(posterior_log_std)
+                
+                # Sample from posterior
+                std = torch.exp(posterior_log_std.clamp(-10, 10))
+                dist = Normal(posterior_mean, std)
+                latent = dist.rsample()  # [B, A, latent_dim]
                 latent_codes.append(latent)
-            latent_codes = torch.stack(latent_codes)  # [S, B, A, latent_dim]
+            
+            latent_codes = torch.stack(latent_codes)  # [num_modes_train, B, A, latent_dim]
+            # Stack prior/posterior params: [num_modes_train, B, A, latent_dim]
+            prior_means = torch.stack(prior_means_list)
+            prior_log_stds = torch.stack(prior_log_stds_list)
+            posterior_means = torch.stack(posterior_means_list)
+            posterior_log_stds = torch.stack(posterior_log_stds_list)
         else:
             # Inference: sample from prior
             latent_codes = []
@@ -359,26 +433,37 @@ class DiverseForecaster(nn.Module):
                 latent = self.sample_latent(agent_encodings, mode='prior')
                 latent_codes.append(latent)
             latent_codes = torch.stack(latent_codes)  # [S, B, A, latent_dim]
+            # For inference, prior/posterior params not needed
+            prior_means = None
+            prior_log_stds = None
+            posterior_means = None
+            posterior_log_stds = None
         
         # Decode trajectories - ensure scene consistency
         # According to the paper, we model a joint distribution over all agents
         # All agents in a sample share the same latent code structure, ensuring
         # scene-level consistency (e.g., if one agent yields, others react accordingly)
         predictions = []
-        for s in range(S):
+        num_modes_decode = num_modes_train if mode == 'train' else S
+        for s in range(num_modes_decode):
             latent = latent_codes[s]  # [B, A, latent_dim]
             traj = self.decode_trajectory(agent_encodings, latent)
             predictions.append(traj)
-        predictions = torch.stack(predictions)  # [S, B, A, T_fut, 2]
+        predictions = torch.stack(predictions)  # [num_modes_decode, B, A, T_fut, 2]
+        
+        # Clear intermediate tensors
+        del latent_codes, agent_encodings
         
         # Compute diversity based on planner reactions if available
+        # For training, skip planner-based diversity to save memory and avoid gradient issues
         diversity_matrix = self.compute_diversity_reward(
             predictions, planner, ego_state, goal, agent_sizes, ego_idx
         )
         
         # Compute sample probabilities (simplified - in practice would use scorer)
         # Uniform for now
-        probabilities = torch.ones(S, B, device=predictions.device) / S
+        num_modes_prob = predictions.shape[0]  # Use actual number of modes
+        probabilities = torch.ones(num_modes_prob, B, device=predictions.device) / num_modes_prob
         
-        return predictions, probabilities, diversity_matrix
+        return predictions, probabilities, diversity_matrix, prior_means, prior_log_stds, posterior_means, posterior_log_stds
 

@@ -32,23 +32,37 @@ def main():
     if args.data_root:
         config['data']['data_root'] = args.data_root
     
+    # Determine dataset type and version
+    dataset_type = config['data'].get('dataset_type', 'nuscenes')
+    version = config['data'].get('version', 'v1.0-mini')
+    train_split = config['data'].get('train_split', 'mini_train')
+    val_split = config['data'].get('val_split', 'mini_val')
+    
     # Create data loaders
     train_loader = create_dataloader(
         config['data']['data_root'],
-        split='train',
+        split=train_split,
         batch_size=config['training']['batch_size'],
         num_workers=config['data']['num_workers'],
         shuffle=True,
-        pin_memory=config['data']['pin_memory']
+        pin_memory=config['data']['pin_memory'],
+        dataset_type=dataset_type,
+        version=version,
+        history_horizon=config['model']['forecasting']['history_horizon'],
+        future_horizon=config['model']['forecasting']['prediction_horizon']
     )
     
     val_loader = create_dataloader(
         config['data']['data_root'],
-        split='val',
+        split=val_split,
         batch_size=config['training']['batch_size'],
         num_workers=config['data']['num_workers'],
         shuffle=False,
-        pin_memory=config['data']['pin_memory']
+        pin_memory=config['data']['pin_memory'],
+        dataset_type=dataset_type,
+        version=version,
+        history_horizon=config['model']['forecasting']['history_horizon'],
+        future_horizon=config['model']['forecasting']['prediction_horizon']
     )
     
     # Create model

@@ -31,7 +31,7 @@ class LookOut(nn.Module):
         self.planner = ContingencyPlanner(config)
         
     def forward(self, point_clouds, agent_histories, ego_state, goal, 
-                context_features=None, ego_idx=0, mode='inference'):
+                context_features=None, ego_idx=0, mode='inference', **kwargs):
         """
         Forward pass through entire pipeline
         Args:
@@ -58,20 +58,55 @@ class LookOut(nn.Module):
         A = agent_histories.shape[1]
         agent_sizes = torch.ones(B, A + 1, 2, device=agent_histories.device) * 2.0  # Default size
         
-        predictions, uniform_probs, diversity_matrix = self.forecaster(
+        # Get future_gt if available (for training)
+        future_gt = None
+        if mode == 'train' and 'agent_futures' in kwargs:
+            future_gt = kwargs['agent_futures']
+        
+        forecaster_output = self.forecaster(
             agent_histories, context_features, mode=mode, ego_idx=ego_idx,
-            planner=self.planner, ego_state=ego_state, goal=goal, agent_sizes=agent_sizes
+            planner=self.planner, ego_state=ego_state, goal=goal, agent_sizes=agent_sizes,
+            future_gt=future_gt
         )
+        
+        # Unpack forecaster output (now includes prior/posterior params)
+        if len(forecaster_output) == 7:
+            predictions, uniform_probs, diversity_matrix, prior_means, prior_log_stds, posterior_means, posterior_log_stds = forecaster_output
+        else:
+            # Backward compatibility: old format without prior/posterior
+            predictions, uniform_probs, diversity_matrix = forecaster_output
+            prior_means = None
+            prior_log_stds = None
+            posterior_means = None
+            posterior_log_stds = None
         
         # 3. Scoring
-        agent_encodings = self.forecaster.encode_agents(agent_histories, context_features)
-        scores, probabilities = self.scorer(agent_encodings, predictions)
+        # Skip scoring during training to save memory (only needed for inference)
+        if mode == 'train':
+            # Create dummy outputs for training
+            num_modes = predictions.shape[0]
+            B = predictions.shape[1]
+            device = predictions.device
+            scores = torch.zeros(num_modes, B, 1, device=device)
+            probabilities = torch.ones(num_modes, B, device=device) / num_modes
+        else:
+            agent_encodings = self.forecaster.encode_agents(agent_histories, context_features)
+            scores, probabilities = self.scorer(agent_encodings, predictions)
         
         # 4. Planning
-        # Use agent sizes computed above
-        shared_actions, contingent_plans = self.planner(
-            ego_state, predictions, probabilities, agent_sizes, goal
-        )
+        # Skip planning during training to save memory (only needed for inference)
+        if mode == 'train':
+            # Create dummy outputs for training
+            B = ego_state.shape[0]
+            device = ego_state.device
+            shared_actions = torch.zeros(B, self.planner.shared_action_horizon, 2, device=device)
+            contingent_plans = torch.zeros(B, predictions.shape[0], 
+                                          self.planner.planning_horizon, 2, device=device)
+        else:
+            # Use agent sizes computed above
+            shared_actions, contingent_plans = self.planner(
+                ego_state, predictions, probabilities, agent_sizes, goal
+            )
         
         return {
             'detections': detections,
@@ -79,6 +114,10 @@ class LookOut(nn.Module):
             'probabilities': probabilities,
             'shared_action': shared_actions,
             'contingent_plans': contingent_plans,
-            'diversity_matrix': diversity_matrix
+            'diversity_matrix': diversity_matrix,
+            'prior_mean': prior_means,
+            'prior_log_std': prior_log_stds,
+            'posterior_mean': posterior_means,
+            'posterior_log_std': posterior_log_stds
         }
 

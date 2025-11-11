@@ -41,14 +41,33 @@ def main():
     # Setup device
     device = torch.device('cuda' if config['device']['cuda'] and torch.cuda.is_available() else 'cpu')
     
+    # Determine dataset type and version
+    dataset_type = config['data'].get('dataset_type', 'nuscenes')
+    version = config['data'].get('version', 'v1.0-mini')
+    
+    # Map split names for nuScenes
+    if dataset_type == 'nuscenes':
+        if args.split == 'test':
+            split = 'mini_val'  # Use mini_val as test for mini dataset
+        elif args.split == 'val':
+            split = 'mini_val'
+        else:
+            split = 'mini_train'
+    else:
+        split = args.split
+    
     # Create data loader
     test_loader = create_dataloader(
         config['data']['data_root'],
-        split=args.split,
+        split=split,
         batch_size=config['training']['batch_size'],
         num_workers=config['data']['num_workers'],
         shuffle=False,
-        pin_memory=config['data']['pin_memory']
+        pin_memory=config['data']['pin_memory'],
+        dataset_type=dataset_type,
+        version=version,
+        history_horizon=config['model']['forecasting']['history_horizon'],
+        future_horizon=config['model']['forecasting']['prediction_horizon']
     )
     
     # Create model

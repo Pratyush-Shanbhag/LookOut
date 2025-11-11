@@ -23,8 +23,11 @@ class ScenarioScorer(nn.Module):
         # Input: agent encodings + predicted trajectories
         # Encoding dimension: hidden_dim (from forecaster)
         # Trajectory: [S, A, T, 2] -> flattened
-        
-        input_dim = self.hidden_dim + 2 * 50  # encoding + trajectory (T=50)
+        # We'll compute input_dim dynamically in forward() based on actual T
+        # For now, use a reasonable default (will be adjusted in forward)
+        fcfg = config['model']['forecasting']
+        prediction_horizon = fcfg.get('prediction_horizon', 50)
+        input_dim = self.hidden_dim + 2 * prediction_horizon  # encoding + trajectory
         
         layers = []
         layers.append(nn.Linear(input_dim, self.hidden_dim))
@@ -61,6 +64,26 @@ class ScenarioScorer(nn.Module):
         
         # Concatenate
         combined = torch.cat([encodings_expanded, traj_flat], dim=-1)  # [S, B, A, hidden_dim + T*2]
+        
+        # Check if input dimension matches scorer
+        actual_input_dim = combined.shape[-1]
+        expected_input_dim = self.scorer[0].in_features
+        
+        if actual_input_dim != expected_input_dim:
+            # Dynamically create scorer if dimension mismatch
+            # This handles variable prediction horizons
+            layers = []
+            layers.append(nn.Linear(actual_input_dim, self.hidden_dim))
+            layers.append(nn.ReLU())
+            layers.append(nn.Dropout(0.1))
+            
+            for _ in range(self.num_layers - 1):
+                layers.append(nn.Linear(self.hidden_dim, self.hidden_dim))
+                layers.append(nn.ReLU())
+                layers.append(nn.Dropout(0.1))
+            
+            layers.append(nn.Linear(self.hidden_dim, 1))
+            self.scorer = nn.Sequential(*layers).to(combined.device)
         
         # Score each scenario
         scores = []

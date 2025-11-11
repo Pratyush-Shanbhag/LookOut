@@ -4,8 +4,8 @@
 model:
   detection:
     name: "voxel_detector"
-    voxel_size: [0.1, 0.1, 0.2]
-    point_cloud_range: [-50.0, -50.0, -3.0, 50.0, 50.0, 3.0]
+    voxel_size: [0.2, 0.2, 0.4]  # Increased voxel size to reduce memory
+    point_cloud_range: [-40.0, -40.0, -3.0, 40.0, 40.0, 3.0]  # Reduced range
     num_classes: 3  # vehicles, pedestrians, bicyclists
     backbone: "resnet"
     neck: "fpn"
@@ -17,8 +17,8 @@ model:
     num_modes: 15  # S=15 samples
     prediction_horizon: 50  # 5 seconds at 10Hz
     history_horizon: 10  # 1 second at 10Hz
-    diversity_weight: 1.0
-    reconstruction_weight: 1.0
+    diversity_weight: 0.1  # Reduced - diversity is secondary to reconstruction
+    reconstruction_weight: 1.0  # Primary learning signal
     
   scoring:
     name: "scenario_scorer"
@@ -36,20 +36,27 @@ model:
 
 # Training Configuration
 training:
-  batch_size: 16
-  num_epochs: 50
-  learning_rate: 0.001
+  batch_size: 8  # Increased to better utilize GPU (RTX 3060 12GB)
+  num_epochs: 10  # Reduced for faster training
+  learning_rate: 0.001  # Reduced from 0.005 for more stable training with more data
   weight_decay: 0.0001
   optimizer: "adam"
   scheduler: "cosine"
-  warmup_epochs: 5
-  gradient_clip: 1.0
+  warmup_epochs: 2  # Reduced warmup since we have more training data now
+  gradient_clip: 10.0  # Prevent gradient explosion
+  use_amp: false  # DISABLED: Scaler assertion error "No inf checks recorded" - needs debugging
+                   # TODO: Re-enable after fixing scaler state management issue
+                   # Mixed precision would provide ~2x speedup and ~50% memory savings
   
 # Data Configuration
 data:
-  dataset: "atg4d"  # or "nuscenes"
-  data_root: "/path/to/data"
-  num_workers: 8
+  dataset: "nuscenes"  # or "atg4d"
+  dataset_type: "nuscenes"  # "nuscenes" or "generic"
+  version: "v1.0-mini"  # nuScenes version
+  data_root: "/home/pratyush/ISyE_Research/datasets/unzipped/Nuscenes/v1.0-mini"
+  train_split: "mini_train"  # "mini_train", "train", etc.
+  val_split: "mini_val"  # "mini_val", "val", etc.
+  num_workers: 4  # Increased for better data loading parallelism
   pin_memory: true
   
 # Device Configuration

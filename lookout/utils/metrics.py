@@ -64,42 +64,94 @@ def compute_iou_batch(boxes1, boxes2):
 
 
 def compute_sade(predicted, ground_truth):
-    """Compute Scene Average Displacement Error (SADE)"""
-    # predicted: [S, A, T, 2] - S samples, A agents, T timesteps, 2D position
-    # ground_truth: [A, T, 2]
+    """Compute Scene Average Displacement Error (SADE)
     
-    if len(predicted.shape) == 4:
+    Args:
+        predicted: [S, B, A, T, 2] or [S, A, T, 2] - S samples, B batches, A agents, T timesteps
+        ground_truth: [B, A, T, 2] or [A, T, 2] - ground truth trajectories
+    Returns:
+        min_sade: Minimum SADE across samples
+        mean_sade: Mean SADE across samples
+    """
+    if len(predicted.shape) == 5:
+        # [S, B, A, T, 2]
+        S, B, A, T, _ = predicted.shape
+        # Expand ground truth to match: [B, A, T, 2] -> [S, B, A, T, 2]
+        gt_expanded = ground_truth.unsqueeze(0).expand(S, -1, -1, -1, -1)
+        # Compute errors: [S, B, A, T]
+        errors = torch.norm(predicted - gt_expanded, dim=-1)
+        # Min over samples: [B, A, T]
+        min_errors = errors.min(dim=0)[0]
+        min_sade = min_errors.mean()
+        # Mean over samples: [B, A, T]
+        mean_errors = errors.mean(dim=0)
+        mean_sade = mean_errors.mean()
+        return min_sade, mean_sade
+    elif len(predicted.shape) == 4:
+        # [S, A, T, 2] - single batch case
         S, A, T, _ = predicted.shape
-        # Compute min SADE across samples
         errors = torch.norm(predicted - ground_truth.unsqueeze(0), dim=-1)  # [S, A, T]
         min_errors = errors.min(dim=0)[0]  # [A, T]
-        sade = min_errors.mean()
-        return sade
+        min_sade = min_errors.mean()
+        mean_errors = errors.mean(dim=0)  # [A, T]
+        mean_sade = mean_errors.mean()
+        return min_sade, mean_sade
     else:
-        # Single sample case
+        # Single sample case: [A, T, 2]
         errors = torch.norm(predicted - ground_truth, dim=-1)
-        return errors.mean()
+        sade = errors.mean()
+        return sade, sade
 
 
 def compute_sasd(predicted, ground_truth):
-    """Compute Scene Average Scale Displacement (SASD)"""
-    # Measures diversity of predictions
-    if len(predicted.shape) == 4:
+    """Compute Scene Average Scale Displacement (SASD)
+    Measures diversity of predictions
+    
+    Args:
+        predicted: [S, B, A, T, 2] or [S, A, T, 2] - diverse predictions
+        ground_truth: [B, A, T, 2] or [A, T, 2] - ground truth (not used, but kept for API consistency)
+    Returns:
+        min_sasd: Minimum pairwise distance (least diverse pair)
+        mean_sasd: Mean pairwise distance (average diversity)
+    """
+    if len(predicted.shape) == 5:
+        # [S, B, A, T, 2]
+        S, B, A, T, _ = predicted.shape
+        # Flatten: [S, B, A*T, 2]
+        pred_flat = predicted.reshape(S, B, A * T, 2)
+        distances = []
+        for b in range(B):
+            for i in range(S):
+                for j in range(i + 1, S):
+                    dist = torch.norm(pred_flat[i, b] - pred_flat[j, b], dim=-1)
+                    distances.append(dist.mean())
+        if len(distances) > 0:
+            distances_tensor = torch.stack(distances)
+            min_sasd = distances_tensor.min()
+            mean_sasd = distances_tensor.mean()
+        else:
+            min_sasd = torch.tensor(0.0, device=predicted.device)
+            mean_sasd = torch.tensor(0.0, device=predicted.device)
+        return min_sasd, mean_sasd
+    elif len(predicted.shape) == 4:
+        # [S, A, T, 2]
         S, A, T, _ = predicted.shape
-        # Compute pairwise distances between samples
         pred_flat = predicted.reshape(S, A * T, 2)
         distances = []
         for i in range(S):
             for j in range(i + 1, S):
                 dist = torch.norm(pred_flat[i] - pred_flat[j], dim=-1)
-                distances.append(dist)
+                distances.append(dist.mean())
         if len(distances) > 0:
-            sasd = torch.stack(distances).mean()
+            distances_tensor = torch.stack(distances)
+            min_sasd = distances_tensor.min()
+            mean_sasd = distances_tensor.mean()
         else:
-            sasd = torch.tensor(0.0)
-        return sasd
+            min_sasd = torch.tensor(0.0, device=predicted.device)
+            mean_sasd = torch.tensor(0.0, device=predicted.device)
+        return min_sasd, mean_sasd
     else:
-        return torch.tensor(0.0)
+        return torch.tensor(0.0), torch.tensor(0.0)
 
 
 def compute_collision_rate(ego_trajectory, other_trajectories, agent_sizes):

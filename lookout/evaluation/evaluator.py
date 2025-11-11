@@ -84,15 +84,15 @@ class Evaluator:
         predictions = outputs['predictions']  # [S, B, A, T, 2]
         ground_truth = batch['agent_futures']  # [B, A, T, 2]
         
-        # SADE
-        sade = compute_sade(predictions, ground_truth)
-        metrics['minSADE'] = sade.item()
-        metrics['meanSADE'] = sade.item()
+        # SADE (Scene Average Displacement Error)
+        min_sade, mean_sade = compute_sade(predictions, ground_truth)
+        metrics['minSADE'] = min_sade.item() if isinstance(min_sade, torch.Tensor) else min_sade
+        metrics['meanSADE'] = mean_sade.item() if isinstance(mean_sade, torch.Tensor) else mean_sade
         
-        # SASD
-        sasd = compute_sasd(predictions, ground_truth)
-        metrics['minSASD'] = sasd.item()
-        metrics['meanSASD'] = sasd.item()
+        # SASD (Scene Average Scale Displacement - diversity metric)
+        min_sasd, mean_sasd = compute_sasd(predictions, ground_truth)
+        metrics['minSASD'] = min_sasd.item() if isinstance(min_sasd, torch.Tensor) else min_sasd
+        metrics['meanSASD'] = mean_sasd.item() if isinstance(mean_sasd, torch.Tensor) else mean_sasd
         
         # Planning metrics
         if 'shared_action' in outputs:

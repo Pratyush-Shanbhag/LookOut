@@ -17,17 +17,23 @@ class VoxelFeatureExtractor(nn.Module):
         self.conv3 = nn.Conv3d(64, out_channels, kernel_size=3, padding=1, stride=2)
         self.bn3 = nn.BatchNorm3d(out_channels)
         
-    def forward(self, voxel_features, voxel_coords):
-        """Extract features from voxels"""
-        # voxel_features: [N, C] - features for each voxel
-        # voxel_coords: [N, 4] - (batch_idx, x, y, z) coordinates
+    def forward(self, voxel_features, voxel_coords=None):
+        """Extract features from voxels
         
-        # For simplicity, we'll use dense 3D convolution
-        # In practice, sparse convolutions would be more efficient
-        x = F.relu(self.bn1(self.conv1(voxel_features)))
-        x = F.relu(self.bn2(self.conv2(x)))
-        x = F.relu(self.bn3(self.conv3(x)))
-        return x
+        Args:
+            voxel_features: [B, C, Z, Y, X] - dense 3D feature grid OR [N, C] - sparse voxel features
+            voxel_coords: [N, 4] - (batch_idx, x, y, z) coordinates (optional, for sparse)
+        """
+        # If voxel_features is dense [B, C, Z, Y, X], use it directly
+        if len(voxel_features.shape) == 5:
+            x = F.relu(self.bn1(self.conv1(voxel_features)))
+            x = F.relu(self.bn2(self.conv2(x)))
+            x = F.relu(self.bn3(self.conv3(x)))
+            return x
+        else:
+            # Sparse voxel features - would need sparse convolution implementation
+            # For now, this path is not used
+            raise NotImplementedError("Sparse voxel features not yet implemented")
 
 
 class VoxelDetector(nn.Module):
@@ -145,31 +151,75 @@ class VoxelDetector(nn.Module):
                 all_features.append(None)
                 continue
             
-            # Extract features (simplified - in practice would use sparse convolutions)
-            # For now, create dense grid
+            # Memory-efficient feature extraction
+            # Instead of creating a full dense grid, we'll work with sparse voxels
+            # and create a smaller dense representation only for occupied voxels
             pc_range = torch.tensor(self.point_cloud_range, device=points.device)
             voxel_size = torch.tensor(self.voxel_size, device=points.device)
             grid_size = ((pc_range[3:] - pc_range[:3]) / voxel_size).long()
             
-            # Create dense feature grid (simplified)
-            # In practice, use sparse convolutions for efficiency
-            dense_features = torch.zeros(1, 4, grid_size[2], grid_size[1], grid_size[0], 
-                                        device=points.device)
+            # Filter valid voxel coordinates
+            valid_mask = (voxel_coords >= 0).all(dim=1) & (voxel_coords < grid_size).all(dim=1)
+            if not valid_mask.any():
+                all_detections.append(torch.zeros(0, 8, device=points.device))
+                all_features.append(None)
+                continue
             
-            # Place voxel features
-            for i, coord in enumerate(voxel_coords):
-                if (coord >= 0).all() and (coord < grid_size).all():
-                    dense_features[0, :, coord[2], coord[1], coord[0]] = voxel_features[i]
+            valid_voxel_features = voxel_features[valid_mask]
+            valid_voxel_coords = voxel_coords[valid_mask]
             
-            # Extract features
-            x = dense_features.squeeze(0)  # [C, Z, Y, X]
-            x = self.voxel_extractor(x.unsqueeze(0))  # [1, C, Z', Y', X']
+            # Create a more memory-efficient representation
+            # Instead of full dense grid, create a smaller BEV projection directly
+            # This is more aligned with standard voxel-based detectors
             
-            # Project to BEV (take max along Z dimension)
-            bev_features = x.max(dim=2)[0]  # [1, C, Y', X']
+            # Project to BEV (Bird's Eye View) by aggregating along Z dimension
+            # Create 2D grid instead of 3D to save memory
+            bev_grid_size = grid_size[:2]  # [X, Y]
+            bev_features = torch.zeros(4, bev_grid_size[1], bev_grid_size[0], device=points.device)
+            bev_count = torch.zeros(bev_grid_size[1], bev_grid_size[0], device=points.device)
+            
+            # Aggregate voxel features into BEV grid (memory-efficient)
+            # Use vectorized operations instead of loop
+            x_indices = valid_voxel_coords[:, 0].clamp(0, bev_grid_size[0] - 1)
+            y_indices = valid_voxel_coords[:, 1].clamp(0, bev_grid_size[1] - 1)
+            
+            # Use vectorized scatter_add for efficient aggregation
+            # Convert to linear indices for faster indexing
+            linear_indices = y_indices * bev_grid_size[0] + x_indices
+            # Use scatter_add for vectorized aggregation
+            bev_features_flat = bev_features.view(4, -1)  # [4, H*W]
+            bev_count_flat = bev_count.view(-1)  # [H*W]
+            
+            # Scatter add using advanced indexing (vectorized) - operations on view update original
+            for c in range(4):
+                bev_features_flat[c].index_add_(0, linear_indices, valid_voxel_features[:, c])
+            bev_count_flat.index_add_(0, linear_indices, torch.ones(len(valid_voxel_features), device=bev_count.device))
+            
+            # bev_features and bev_count are updated via the view, now normalize
+            # Normalize by count (mean pooling) - use inplace
+            mask = bev_count > 0
+            if mask.any():
+                bev_features[:, mask] /= bev_count[mask].unsqueeze(0)
+            
+            # Clear intermediate tensors
+            del valid_voxel_features, valid_voxel_coords, voxel_features, voxel_coords
+            
+            # Use the voxel extractor with a single Z slice (treat as 3D with Z=1)
+            # Expand to add batch dimension and Z dimension (single slice)
+            x = bev_features.unsqueeze(0).unsqueeze(2)  # [1, 4, 1, Y, X] - treat as 3D with Z=1
+            # Clear bev_features to save memory
+            del bev_features, bev_count
+            
+            # Use voxel extractor (3D convs work on single Z slice)
+            x = self.voxel_extractor(x, None)  # [1, 128, 1, Y', X']
+            
+            # Project to BEV (already BEV, just squeeze Z)
+            bev_features = x.squeeze(2)  # [1, 128, Y', X']
+            del x
             
             # Backbone
             features = self.backbone(bev_features)  # [1, 256, Y'', X'']
+            del bev_features
             
             # Detection heads
             cls_logits = self.cls_head(features)  # [1, num_classes, Y'', X'']
